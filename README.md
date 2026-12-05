@@ -64,7 +64,7 @@ Training can be resumed with `--resume`.
 
 ## Pretrained weights
 
-The four trained generators behind the reported results are attached to the [v1.0 release](https://github.com/reuvenwachtel/thermal-face-recognition/releases/tag/v1.0):
+The four trained generators behind the reported results are not public: they were trained on identifiable faces from the IRIS database, and the generators reproduce the appearance of the people they were trained on. They are kept in a private repository and are available on request, subject to the IRIS terms of use:
 
 | File | Generator | Trained on |
 |---|---|---|
@@ -73,12 +73,12 @@ The four trained generators behind the reported results are attached to the [v1.
 | `A_p2p_unseen.pt` | Pix2Pix | 20 identities (9 held out) |
 | `D_hybrid_id_unseen.pt` | HybridTransUNet | 20 identities (9 held out) |
 
-To place them where `run_experiments.sh` and `evaluate.py` expect them (training is then skipped):
+With access to that repository, this places them where `run_experiments.sh` and `evaluate.py` expect them (training is then skipped):
 
 ```bash
 for r in A_p2p D_hybrid_id A_p2p_unseen D_hybrid_id_unseen; do
   mkdir -p runs/$r
-  gh release download v1.0 -R reuvenwachtel/thermal-face-recognition -p "$r.pt" -O runs/$r/G_final.pt
+  gh release download v1.0 -R reuvenwachtel/thermal-face-recognition-weights -p "$r.pt" -O runs/$r/G_final.pt
 done
 ```
 
