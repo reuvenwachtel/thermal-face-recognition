@@ -1,6 +1,6 @@
 # data (the IRIS database may not be redistributed) and derived images
 Data/
-Data_aligned/
+Data_aligned
 data/
 *.bmp
 
@@ -25,3 +25,4 @@ __pycache__/
 # release staging (weights are published as GitHub Release assets)
 release_assets/
 publish_release.sh
+.claude/

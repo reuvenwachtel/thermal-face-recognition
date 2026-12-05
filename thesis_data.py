@@ -15,10 +15,12 @@ HELDOUT_FILE = "heldout_subjects.txt"
 
 
 def heldout_subjects(data_root):
+    """Identities listed in <data_root>/heldout_subjects.txt (empty set if the file does not exist)."""
     p = os.path.join(data_root, HELDOUT_FILE)
     if not os.path.exists(p):
         return set()
-    return {l.strip() for l in open(p) if l.strip()}
+    with open(p) as f:
+        return {line.strip() for line in f if line.strip()}
 
 
 def load_pairs(data_root, splits=("train",), include_flagged=True, folders=None, subjects="all"):
@@ -51,6 +53,7 @@ def load_pairs(data_root, splits=("train",), include_flagged=True, folders=None,
 
 
 def num_classes(data_root, rows=None):
+    """Number of identity labels in `rows`, or in the whole pairs.csv if rows is None."""
     if rows is not None:
         return 1 + max(r["label"] for r in rows)
     with open(os.path.join(data_root, "pairs.csv")) as f:

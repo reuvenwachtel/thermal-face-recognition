@@ -56,6 +56,7 @@ def quant(x, bins=32):
 
 
 def mutual_info(aq, bq, bins=32):
+    """Mutual information between two images that were already quantised with quant()."""
     joint = np.bincount((aq * bins + bq).ravel(), minlength=bins * bins).astype(np.float64)
     p = joint.reshape(bins, bins) / joint.sum()
     px, py = p.sum(1, keepdims=True), p.sum(0, keepdims=True)
@@ -64,6 +65,7 @@ def mutual_info(aq, bq, bins=32):
 
 
 def warp_vis(vis, s, tx, ty, flags=cv2.INTER_LINEAR):
+    """Resample a visible frame into IR coordinates: IR pixel (x, y) takes VIS pixel (s*x+tx, s*y+ty)."""
     M = np.array([[s, 0, tx], [0, s, ty]], np.float32)
     return cv2.warpAffine(vis, M, (320, 240), flags=flags | cv2.WARP_INVERSE_MAP)
 
@@ -75,35 +77,38 @@ def _prep_pair(ir_path, vis_path):
 
 
 def _mean_mi(pairs, s, tx, ty, step):
+    """Mean MI over (ir, vis) pairs for one transform, on the IR active area subsampled by `step`."""
     return float(np.mean([mutual_info(quant(a[Y0:Y1:step, X0:X1:step]),
                                       quant(warp_vis(b, s, tx, ty)[Y0:Y1:step, X0:X1:step]))
                           for a, b in pairs]))
 
 
-def estimate_subject_transform(args):
+def estimate_subject_transform(task):
     """Stage 1: one similarity transform per subject (= per recording session),
     maximising the mean MI over up to `n_frames` of that subject's pairs.
     Averaging over many frames makes it robust to frames where the two cameras
     were not triggered at exactly the same moment."""
-    subject, jobs, n_frames = args
+    subject, jobs, n_frames = task
     rng = np.random.default_rng(0)
     sel = [jobs[i] for i in rng.permutation(len(jobs))[:n_frames]]
     pairs = [_prep_pair(j["ir_src"], j["vis_src"]) for j in sel]
+    # coarse search around the global transform: scale +-14 %, shifts +-36 px (images subsampled by 4)
     best = (-1.0, S, TX, TY)
-    for ds in np.arange(0.86, 1.141, 0.02):                     # coarse
+    for scale_factor in np.arange(0.86, 1.141, 0.02):
         for dx in range(-36, 37, 3):
             for dy in range(-36, 37, 3):
-                v = _mean_mi(pairs, S * ds, TX + dx, TY + dy, 4)
-                if v > best[0]:
-                    best = (v, S * ds, TX + dx, TY + dy)
+                mi = _mean_mi(pairs, S * scale_factor, TX + dx, TY + dy, 4)
+                if mi > best[0]:
+                    best = (mi, S * scale_factor, TX + dx, TY + dy)
+    # fine search around the coarse optimum: scale +-1 %, shifts +-3 px (images subsampled by 2)
     _, s0, tx0, ty0 = best
     best = (_mean_mi(pairs, s0, tx0, ty0, 2), s0, tx0, ty0)
-    for ds in (0.99, 1.0, 1.01):                                  # fine
+    for scale_factor in (0.99, 1.0, 1.01):
         for dx in range(-3, 4):
             for dy in range(-3, 4):
-                v = _mean_mi(pairs, s0 * ds, tx0 + dx, ty0 + dy, 2)
-                if v > best[0]:
-                    best = (v, s0 * ds, tx0 + dx, ty0 + dy)
+                mi = _mean_mi(pairs, s0 * scale_factor, tx0 + dx, ty0 + dy, 2)
+                if mi > best[0]:
+                    best = (mi, s0 * scale_factor, tx0 + dx, ty0 + dy)
     v, s, tx, ty = best
     at_edge = abs(tx - TX) > 34 or abs(ty - TY) > 34 or not (0.865 * S < s < 1.135 * S)
     return subject, dict(scale=s, tx=tx, ty=ty, mi=v, at_edge=at_edge, n=len(pairs))
@@ -186,8 +191,9 @@ def list_pairs(src):
     return jobs, labels
 
 
-def process(args):
-    job, dst, subj_T = args
+def process(task):
+    """Register, crop and save one pair; returns its row for pairs.csv."""
+    job, dst, subj_T = task
     ir = cv2.imread(job["ir_src"], cv2.IMREAD_GRAYSCALE)
     vis = cv2.imread(job["vis_src"], cv2.IMREAD_COLOR)
     if ir is None or vis is None:
@@ -247,11 +253,11 @@ def main():
                     help="pairs used to estimate each subject's transform")
     ap.add_argument("--overrides", default="align_overrides.csv",
                     help="optional CSV: subject,scale,tx,ty -- replaces the estimate for that subject")
-    a = ap.parse_args()
+    args = ap.parse_args()
 
-    jobs, labels = list_pairs(a.src)
-    os.makedirs(a.dst, exist_ok=True)
-    print(f"{len(labels)} subjects, {len(jobs)} pairs -> {a.dst}")
+    jobs, labels = list_pairs(args.src)
+    os.makedirs(args.dst, exist_ok=True)
+    print(f"{len(labels)} subjects, {len(jobs)} pairs -> {args.dst}")
 
     subj_T = {}
     by_subj = {}
@@ -259,27 +265,27 @@ def main():
         if j["split"] != "dark":
             by_subj.setdefault(j["subject"], []).append(j)
     print("Stage 1: estimating one IR<-VIS transform per subject ...")
-    with Pool(a.workers) as pool:
+    with Pool(args.workers) as pool:
         for subj, T in pool.imap_unordered(estimate_subject_transform,
-                                           [(k, v, a.frames_per_subject) for k, v in by_subj.items()]):
+                                           [(k, v, args.frames_per_subject) for k, v in by_subj.items()]):
             subj_T[subj] = T
             warn = "  <-- at search edge, check QC sheet" if T["at_edge"] else ""
             print(f"  {subj:14s} s={T['scale']:.3f} tx={T['tx']:6.1f} ty={T['ty']:6.1f} MI={T['mi']:.3f}{warn}")
-    if os.path.exists(a.overrides):
-        with open(a.overrides) as f:
+    if os.path.exists(args.overrides):
+        with open(args.overrides) as f:
             for r in csv.DictReader(f):
                 subj_T[r["subject"]] = dict(scale=float(r["scale"]), tx=float(r["tx"]), ty=float(r["ty"]),
                                             mi=np.nan, at_edge=False, n=0)
                 print(f"  override applied for {r['subject']}")
-    with open(os.path.join(a.dst, "subject_transforms.csv"), "w", newline="") as f:
+    with open(os.path.join(args.dst, "subject_transforms.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["subject", "scale", "tx", "ty", "mi", "at_edge"])
         for k, T in sorted(subj_T.items(), key=lambda kv: labels[kv[0]]):
             w.writerow([k, round(T["scale"], 4), round(T["tx"], 2), round(T["ty"], 2), round(T["mi"], 4), int(T["at_edge"])])
     print("Stage 2: per-pair refinement, crop and save ...")
 
-    with Pool(a.workers) as pool:
-        rows = [r for r in pool.imap(process, [(j, a.dst, subj_T) for j in jobs], chunksize=8) if r]
+    with Pool(args.workers) as pool:
+        rows = [r for r in pool.imap(process, [(j, args.dst, subj_T) for j in jobs], chunksize=8) if r]
 
     # Flag pairs that are likely temporally out of sync: MI far below the subject's typical value
     # (MI < median - 3 * 1.4826 * MAD, i.e. a robust 3-sigma outlier test per subject)
@@ -293,7 +299,7 @@ def main():
                 r["flagged"] = 1
     keys = ["subject", "label", "category", "folder", "frame", "split", "ir_path", "vis_path",
             "scale", "tx", "ty", "mi", "flagged", "crop_x0", "ir_src", "vis_src"]
-    with open(os.path.join(a.dst, "pairs.csv"), "w", newline="") as f:
+    with open(os.path.join(args.dst, "pairs.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
@@ -301,9 +307,9 @@ def main():
         sub = [r for r in rows if r["split"] == sp]
         fl = sum(int(r.get("flagged", 0)) for r in sub)
         print(f"  {sp:5s}: {len(sub):5d} pairs, {fl} flagged")
-    if not a.no_qc:
-        contact_sheets(a.dst, [r for r in rows if r["split"] != "dark"])
-        print(f"QC contact sheets written to {a.dst}/_qc (red label = flagged pair)")
+    if not args.no_qc:
+        contact_sheets(args.dst, [r for r in rows if r["split"] != "dark"])
+        print(f"QC contact sheets written to {args.dst}/_qc (red label = flagged pair)")
 
 
 if __name__ == "__main__":

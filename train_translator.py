@@ -44,6 +44,13 @@ def build_generator(arch):
     return Pix2PixUNet() if arch == "pix2pix" else HybridTransUNet()
 
 
+def lr_factor(epoch, epochs, decay_from):
+    """Learning-rate multiplier: constant until decay_from, then linear decay to 0 at the last epoch."""
+    if epoch < decay_from:
+        return 1.0
+    return max(0.0, 1 - (epoch - decay_from) / max(1, epochs - decay_from))
+
+
 def parse():
     ap = argparse.ArgumentParser()
     ap.add_argument("--preset", choices=PRESETS, required=True)
@@ -65,40 +72,43 @@ def parse():
     for k in ("l1", "lpips", "fm", "id", "lr_g", "lr_d"):
         ap.add_argument(f"--{k}", type=float, default=None)
     ap.add_argument("--batch", type=int, default=None)
-    a = ap.parse_args()
-    cfg = dict(PRESETS[a.preset])
+    args = ap.parse_args()
+    cfg = dict(PRESETS[args.preset])
     for k in ("l1", "lpips", "fm", "id", "lr_g", "lr_d", "batch"):
-        if getattr(a, k) is not None:
-            cfg[k] = getattr(a, k)
-    cfg.update(preset=a.preset, data=a.data, epochs=a.epochs, seed=a.seed,
-               decay_from=a.decay_from if a.decay_from is not None else a.epochs // 2,
-               include_flagged=a.include_flagged, subjects=a.subjects)
-    return a, cfg
+        if getattr(args, k) is not None:
+            cfg[k] = getattr(args, k)
+    cfg.update(preset=args.preset, data=args.data, epochs=args.epochs, seed=args.seed,
+               decay_from=args.decay_from if args.decay_from is not None else args.epochs // 2,
+               include_flagged=args.include_flagged, subjects=args.subjects)
+    return args, cfg
 
 
 def main():
-    a, cfg = parse()
-    random.seed(cfg["seed"]); np.random.seed(cfg["seed"]); torch.manual_seed(cfg["seed"])
+    args, cfg = parse()
+    random.seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    torch.manual_seed(cfg["seed"])
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    use_bf16 = dev == "cuda" and not a.no_bf16 and torch.cuda.is_bf16_supported()
+    use_bf16 = dev == "cuda" and not args.no_bf16 and torch.cuda.is_bf16_supported()
     amp = torch.autocast(device_type=dev, dtype=torch.bfloat16, enabled=use_bf16)
-    os.makedirs(os.path.join(a.out, "samples"), exist_ok=True)
-    with open(os.path.join(a.out, "config.json"), "w") as f:
+    os.makedirs(os.path.join(args.out, "samples"), exist_ok=True)
+    with open(os.path.join(args.out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
 
     # ---------------- data ----------------
-    subj = cfg.get("subjects", "all")
-    train_rows = load_pairs(cfg["data"], ("train",), include_flagged=cfg["include_flagged"], subjects=subj)
-    # samples are drawn from held-out identities when training on 'seen' only
-    test_rows = load_pairs(cfg["data"], ("test",), include_flagged=False, subjects="heldout" if subj == "seen" else "all")
+    subjects = cfg["subjects"]
+    train_rows = load_pairs(cfg["data"], ("train",), include_flagged=cfg["include_flagged"], subjects=subjects)
+    # the sample images show held-out identities when training on 'seen' only
+    sample_subjects = "heldout" if subjects == "seen" else "all"
+    test_rows = load_pairs(cfg["data"], ("test",), include_flagged=False, subjects=sample_subjects)
     train_ds = PairDataset(cfg["data"], train_rows, augment=True)
-    dl = DataLoader(train_ds, batch_size=cfg["batch"], shuffle=True, num_workers=a.workers,
-                    drop_last=True, pin_memory=(dev == "cuda"), persistent_workers=a.workers > 0)
+    dl = DataLoader(train_ds, batch_size=cfg["batch"], shuffle=True, num_workers=args.workers,
+                    drop_last=True, pin_memory=(dev == "cuda"), persistent_workers=args.workers > 0)
     fixed_idx = np.linspace(0, len(test_rows) - 1, 8).astype(int)       # fixed test pairs for samples
-    fixed = [PairDataset(cfg["data"], test_rows)[i] for i in fixed_idx]
-    fixed_ir = torch.stack([f[0] for f in fixed]).to(dev)
-    fixed_vis = torch.stack([f[1] for f in fixed]).to(dev)
-    print(f"subjects {subj}  train pairs {len(train_rows)} ({len({r['subject'] for r in train_rows})} identities)  "
+    sample_ds = PairDataset(cfg["data"], test_rows)
+    fixed_ir = torch.stack([sample_ds[i][0] for i in fixed_idx]).to(dev)
+    fixed_vis = torch.stack([sample_ds[i][1] for i in fixed_idx]).to(dev)
+    print(f"subjects {subjects}  train pairs {len(train_rows)} ({len({r['subject'] for r in train_rows})} identities)  "
           f"sample pairs {len(test_rows)}  device {dev}  bf16 {use_bf16}")
 
     # ---------------- models ----------------
@@ -107,7 +117,8 @@ def main():
     print(f"G {cfg['arch']}: {count_params(G):.1f} M params   D {cfg['disc']}: {count_params(D):.1f} M params")
     opt_g = torch.optim.Adam(G.parameters(), lr=cfg["lr_g"], betas=(0.5, 0.999))
     opt_d = torch.optim.Adam(D.parameters(), lr=cfg["lr_d"], betas=(0.5, 0.999))
-    decay = lambda ep: 1.0 if ep < cfg["decay_from"] else max(0.0, 1 - (ep - cfg["decay_from"]) / max(1, cfg["epochs"] - cfg["decay_from"]))
+    def decay(epoch):
+        return lr_factor(epoch, cfg["epochs"], cfg["decay_from"])
     sch_g = torch.optim.lr_scheduler.LambdaLR(opt_g, decay)
     sch_d = torch.optim.lr_scheduler.LambdaLR(opt_d, decay)
     bce = nn.BCEWithLogitsLoss()
@@ -115,24 +126,30 @@ def main():
     id_fn = IdentityLoss("vggface2").to(dev) if cfg["id"] > 0 else None
 
     start = 0
-    ck = os.path.join(a.out, "last.pt")
-    if a.resume and os.path.exists(ck):
-        s = torch.load(ck, map_location=dev)
-        G.load_state_dict(s["G"]); D.load_state_dict(s["D"])
-        opt_g.load_state_dict(s["opt_g"]); opt_d.load_state_dict(s["opt_d"])
-        sch_g.load_state_dict(s["sch_g"]); sch_d.load_state_dict(s["sch_d"])
-        start = s["epoch"] + 1
+    last_ckpt = os.path.join(args.out, "last.pt")
+    if args.resume and os.path.exists(last_ckpt):
+        saved = torch.load(last_ckpt, map_location=dev)
+        G.load_state_dict(saved["G"])
+        D.load_state_dict(saved["D"])
+        opt_g.load_state_dict(saved["opt_g"])
+        opt_d.load_state_dict(saved["opt_d"])
+        sch_g.load_state_dict(saved["sch_g"])
+        sch_d.load_state_dict(saved["sch_d"])
+        start = saved["epoch"] + 1
         print(f"resumed from epoch {start}")
 
-    log_path = os.path.join(a.out, "log.csv")
-    if start == 0 and not a.smoke:
+    log_path = os.path.join(args.out, "log.csv")
+    if start == 0 and not args.smoke:
         with open(log_path, "w", newline="") as f:
             csv.writer(f).writerow(["epoch", "lr_g", "loss_d", "g_adv", "g_l1", "g_lpips", "g_fm", "g_id", "sec"])
 
     # ---------------- training ----------------
     for ep in range(start, cfg["epochs"]):
-        G.train(); D.train()
-        t0, acc, n = time.time(), np.zeros(6), 0
+        G.train()
+        D.train()
+        t0 = time.time()
+        loss_sums = np.zeros(6)          # loss_d, g_adv, g_l1, g_lpips, g_fm, g_id (same order as log.csv)
+        n_iters = 0
         if dev == "cuda":
             torch.cuda.reset_peak_memory_stats()
         for it, (ir, vis, _, _) in enumerate(dl):
@@ -174,38 +191,42 @@ def main():
             loss_g.float().backward()
             opt_g.step()
 
-            acc += np.array([loss_d.item(), g_adv.item(), g_l1.item(), g_lp.item(), float(g_fm), g_id.item()])
-            n += 1
-            if a.smoke and it == 9:
-                dt = (time.time() - t0) / 10
+            loss_sums += np.array([loss_d.item(), g_adv.item(), g_l1.item(), g_lp.item(), float(g_fm), g_id.item()])
+            n_iters += 1
+            # smoke test: time iterations 5-24, skipping the slow warm-up (cuDNN autotuning, worker start-up)
+            if args.smoke and it == 4:
+                t_warm = time.time()
+            if args.smoke and it == 24:
+                dt = (time.time() - t_warm) / 20
                 mem = torch.cuda.max_memory_allocated() / 2 ** 30 if dev == "cuda" else float("nan")
                 print(f"SMOKE OK  {dt:.3f} s/iter  ->  ~{dt * len(dl) / 60:.1f} min/epoch "
                       f"(~{dt * len(dl) * cfg['epochs'] / 3600:.1f} h for {cfg['epochs']} epochs)   "
                       f"peak GPU memory {mem:.2f} GB")
                 return
 
-        sch_g.step(); sch_d.step()
-        acc /= max(n, 1)
+        sch_g.step()
+        sch_d.step()
+        mean_losses = loss_sums / max(n_iters, 1)
         sec = time.time() - t0
         with open(log_path, "a", newline="") as f:
-            csv.writer(f).writerow([ep, f"{sch_g.get_last_lr()[0]:.2e}", *[f"{v:.4f}" for v in acc], f"{sec:.0f}"])
-        print(f"ep {ep:3d}  D {acc[0]:.3f}  adv {acc[1]:.3f}  L1 {acc[2]:.4f}  lpips {acc[3]:.3f}  "
-              f"fm {acc[4]:.3f}  id {acc[5]:.3f}  ({sec:.0f}s)")
+            csv.writer(f).writerow([ep, f"{sch_g.get_last_lr()[0]:.2e}", *[f"{v:.4f}" for v in mean_losses], f"{sec:.0f}"])
+        d, adv, l1, lp, fm, idl = mean_losses
+        print(f"ep {ep:3d}  D {d:.3f}  adv {adv:.3f}  L1 {l1:.4f}  lpips {lp:.3f}  fm {fm:.3f}  id {idl:.3f}  ({sec:.0f}s)")
 
-        if ep % a.sample_every == 0 or ep == cfg["epochs"] - 1:
+        if ep % args.sample_every == 0 or ep == cfg["epochs"] - 1:
             G.eval()
             with torch.no_grad(), amp:
-                f = G(fixed_ir).float()
-            grid = torch.cat([fixed_ir.repeat(1, 3, 1, 1), f, fixed_vis])        # rows: IR / generated / real
-            save_image(grid * 0.5 + 0.5, os.path.join(a.out, "samples", f"epoch_{ep:03d}.png"), nrow=8)
+                generated = G(fixed_ir).float()
+            grid = torch.cat([fixed_ir.repeat(1, 3, 1, 1), generated, fixed_vis])        # rows: IR / generated / real
+            save_image(grid * 0.5 + 0.5, os.path.join(args.out, "samples", f"epoch_{ep:03d}.png"), nrow=8)
         state = dict(G=G.state_dict(), D=D.state_dict(), opt_g=opt_g.state_dict(), opt_d=opt_d.state_dict(),
                      sch_g=sch_g.state_dict(), sch_d=sch_d.state_dict(), epoch=ep, cfg=cfg)
-        torch.save(state, ck)
-        if (ep + 1) % a.ckpt_every == 0:
-            torch.save(dict(G=G.state_dict(), cfg=cfg, epoch=ep), os.path.join(a.out, f"G_epoch_{ep:03d}.pt"))
+        torch.save(state, last_ckpt)
+        if (ep + 1) % args.ckpt_every == 0:
+            torch.save(dict(G=G.state_dict(), cfg=cfg, epoch=ep), os.path.join(args.out, f"G_epoch_{ep:03d}.pt"))
 
-    torch.save(dict(G=G.state_dict(), cfg=cfg, epoch=cfg["epochs"] - 1), os.path.join(a.out, "G_final.pt"))
-    print("done ->", os.path.join(a.out, "G_final.pt"))
+    torch.save(dict(G=G.state_dict(), cfg=cfg, epoch=cfg["epochs"] - 1), os.path.join(args.out, "G_final.pt"))
+    print("done ->", os.path.join(args.out, "G_final.pt"))
 
 
 if __name__ == "__main__":

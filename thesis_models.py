@@ -164,7 +164,7 @@ class HybridTransUNet(nn.Module):
     """
     256 --res--> 128 --res--> 64 --res--> 32 --res+2xTr--> 16 --4xTr--> (bottleneck)
     and symmetric decoder with U-Net skip connections.
-    Default: base=48 -> ~26 M parameters.
+    Default: base=48 -> 27.9 M parameters.
     """
     def __init__(self, in_channels=1, out_channels=3, base=48, heads=8, n_tr32=2, n_tr16=4):
         super().__init__()

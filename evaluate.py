@@ -106,7 +106,9 @@ def linear_probe(Xtr, ytr, n_cls, seed, epochs=200, lr=1e-3, wd=1e-4, dev="cpu")
     for _ in range(epochs):
         for idx in torch.randperm(len(Xn), generator=g).split(64):
             loss = F.cross_entropy(clf(Xn[idx]), y[idx])
-            opt.zero_grad(); loss.backward(); opt.step()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
 
     def score(Xte, yte):
         with torch.no_grad():
@@ -127,40 +129,42 @@ def main():
     ap.add_argument("--extractors", nargs="*", default=["resnet50", "facenet"])
     ap.add_argument("--subjects", choices=["all", "heldout"], default="all",
                     help="'heldout' = evaluate only on the identities in heldout_subjects.txt")
-    a = ap.parse_args()
+    args = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    os.makedirs(a.out, exist_ok=True)
+    os.makedirs(args.out, exist_ok=True)
 
-    rows = load_pairs(a.data, ("train", "test", "dark"), include_flagged=True, subjects=a.subjects)
-    ds = PairDataset(a.data, rows)
-    dl = DataLoader(ds, batch_size=a.batch, shuffle=False, num_workers=4)
+    rows = load_pairs(args.data, ("train", "test", "dark"), include_flagged=True, subjects=args.subjects)
+    ds = PairDataset(args.data, rows)
+    dl = DataLoader(ds, batch_size=args.batch, shuffle=False, num_workers=4)
     split = np.array([r["split"] for r in rows])
     folder = np.array([r["folder"].lower() for r in rows])
     flagged = np.array([int(float(r.get("flagged") or 0)) for r in rows])
     labels = torch.tensor([r["label"] for r in rows])
-    n_cls = num_classes(a.data, rows)
-    print(f"evaluating {len(rows)} pairs of {n_cls} identities (subjects={a.subjects})")
+    n_cls = num_classes(args.data, rows)
+    print(f"evaluating {len(rows)} pairs of {n_cls} identities (subjects={args.subjects})")
 
     extractors = {}
-    if "resnet50" in a.extractors:
+    if "resnet50" in args.extractors:
         extractors["resnet50"] = ResNetFeat().to(dev)
-    if "facenet" in a.extractors:
+    if "facenet" in args.extractors:
         extractors["facenet"] = FaceNetFeat().to(dev)
     import lpips
     lp = lpips.LPIPS(net="alex", verbose=False).to(dev).eval()
 
     gens = {}
-    for spec in a.gen:
+    for spec in args.gen:
         name, path = spec.split("=", 1)
-        ck = torch.load(path, map_location=dev)
-        G = build_generator(ck["cfg"]["arch"]).to(dev)
-        G.load_state_dict(ck["G"])
+        checkpoint = torch.load(path, map_location=dev)
+        G = build_generator(checkpoint["cfg"]["arch"]).to(dev)
+        G.load_state_dict(checkpoint["G"])
         gens[name] = G.eval()
 
     # ---- one pass over all images: features + image metrics + sample images
     feats = {e: {"IR": [], "VIS": [], **{g: [] for g in gens}} for e in extractors}
     img_m = {g: {"psnr": [], "ssim": [], "lpips": []} for g in gens}
-    sample_idx = set(np.nonzero(split == "test")[0][np.linspace(0, (split == "test").sum() - 1, 6).astype(int)].tolist())
+    # six evenly spaced test pairs for the qualitative grid
+    test_idx = np.nonzero(split == "test")[0]
+    sample_idx = set(test_idx[np.linspace(0, len(test_idx) - 1, 6).astype(int)].tolist())
     samples = {"IR": [], "VIS": [], **{g: [] for g in gens}}
     with torch.no_grad():
         for ir, vis, _, idx in dl:
@@ -187,7 +191,7 @@ def main():
 
     # ---- image quality (test split, well-registered pairs only)
     m_test = (split == "test") & (flagged == 0)
-    with open(os.path.join(a.out, "image_metrics.csv"), "w", newline="") as f:
+    with open(os.path.join(args.out, "image_metrics.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["generator", "n", "psnr_mean", "psnr_std", "ssim_mean", "ssim_std", "lpips_mean", "lpips_std"])
         for g in gens:
@@ -196,14 +200,18 @@ def main():
             print(f"{g:12s} PSNR {vals[0].mean():.2f}  SSIM {vals[1].mean():.3f}  LPIPS {vals[2].mean():.3f}")
 
     # ---- recognition
-    T = lambda m: torch.from_numpy(np.asarray(m, dtype=bool))
-    tr = T(split == "train")
-    test_sets = {"test": T(split == "test"), "test_ex3": T((split == "test") & (folder == "ex3")),
-                 "test_Ron": T((split == "test") & (folder == "ron")), "dark": T(split == "dark")}
+    def mask(condition):
+        return torch.from_numpy(np.asarray(condition, dtype=bool))
+    tr = mask(split == "train")
+    test_sets = {"test": mask(split == "test"),
+                 "test_ex3": mask((split == "test") & (folder == "ex3")),
+                 "test_Ron": mask((split == "test") & (folder == "ron")),
+                 "dark": mask(split == "dark")}
     out_rows = []
 
     def run(ext, gname, protocol, Xtr, ytr, Xall):
-        scorers = [linear_probe(Xtr, ytr, n_cls, s, dev=dev) for s in range(a.seeds)]
+        """Train the linear classifier on (Xtr, ytr) for every seed and score it on each test set of Xall."""
+        scorers = [linear_probe(Xtr, ytr, n_cls, s, dev=dev) for s in range(args.seeds)]
         for ts, m in test_sets.items():
             if m.sum() == 0:
                 continue
@@ -214,15 +222,15 @@ def main():
             print(f"  {ext:8s} {gname:10s} {protocol:22s} {ts:9s} rank-1 {r[1][0]:.3f} +- {r[1][1]:.3f}")
 
     ytr = labels[tr]
-    for e, F_ in feats.items():
-        run(e, "-", "upper: VIS->VIS", F_["VIS"][tr], ytr, F_["VIS"])
-        run(e, "-", "none: VIS->IR", F_["VIS"][tr], ytr, F_["IR"])
-        run(e, "-", "A1: IR->IR", F_["IR"][tr], ytr, F_["IR"])
+    for e, fe in feats.items():
+        run(e, "-", "upper: VIS->VIS", fe["VIS"][tr], ytr, fe["VIS"])
+        run(e, "-", "none: VIS->IR", fe["VIS"][tr], ytr, fe["IR"])
+        run(e, "-", "A1: IR->IR", fe["IR"][tr], ytr, fe["IR"])
         for g in gens:
-            run(e, g, "A2: VIS->G(IR)", F_["VIS"][tr], ytr, F_[g])
-            run(e, g, "A3: G(IR)->G(IR)", F_[g][tr], ytr, F_[g])
-            run(e, g, "A3b: VIS+G(IR)->G(IR)", torch.cat([F_["VIS"][tr], F_[g][tr]]), torch.cat([ytr, ytr]), F_[g])
-    with open(os.path.join(a.out, "recognition.csv"), "w", newline="") as f:
+            run(e, g, "A2: VIS->G(IR)", fe["VIS"][tr], ytr, fe[g])
+            run(e, g, "A3: G(IR)->G(IR)", fe[g][tr], ytr, fe[g])
+            run(e, g, "A3b: VIS+G(IR)->G(IR)", torch.cat([fe["VIS"][tr], fe[g][tr]]), torch.cat([ytr, ytr]), fe[g])
+    with open(os.path.join(args.out, "recognition.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["extractor", "generator", "protocol", "test_set", "n_train", "n_test",
                     "rank1_mean", "rank1_std", "rank3_mean", "rank3_std", "rank5_mean", "rank5_std"])
@@ -232,8 +240,8 @@ def main():
     if gens:
         order = ["IR"] + list(gens) + ["VIS"]
         grid = torch.cat([torch.stack(samples[k]) for k in order])
-        save_image(grid * 0.5 + 0.5, os.path.join(a.out, "samples_grid.png"), nrow=len(samples["IR"]), padding=2)
-        with open(os.path.join(a.out, "samples_grid_rows.txt"), "w") as f:
+        save_image(grid * 0.5 + 0.5, os.path.join(args.out, "samples_grid.png"), nrow=len(samples["IR"]), padding=2)
+        with open(os.path.join(args.out, "samples_grid_rows.txt"), "w") as f:
             f.write("\n".join(order))
 
     # ---- bar chart of rank-1 on the test split
@@ -254,11 +262,11 @@ def main():
             plt.title(f"Identification accuracy -- {e} features")
             plt.grid(axis="y", alpha=0.3)
             plt.tight_layout()
-            plt.savefig(os.path.join(a.out, f"rank1_{e}.png"), dpi=200)
+            plt.savefig(os.path.join(args.out, f"rank1_{e}.png"), dpi=200)
             plt.close()
     except Exception as ex:                        # plotting is optional
         print("plot skipped:", ex)
-    print("results written to", a.out)
+    print("results written to", args.out)
 
 
 if __name__ == "__main__":

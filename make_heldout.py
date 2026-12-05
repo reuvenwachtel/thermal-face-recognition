@@ -17,14 +17,14 @@ ap.add_argument("--data", default="Data_aligned")
 ap.add_argument("--n", type=int, default=9)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--force", action="store_true", help="overwrite an existing selection")
-a = ap.parse_args()
+args = ap.parse_args()
 
-out = os.path.join(a.data, "heldout_subjects.txt")
-if os.path.exists(out) and not a.force:
+out = os.path.join(args.data, "heldout_subjects.txt")
+if os.path.exists(out) and not args.force:
     raise SystemExit(f"{out} already exists (use --force to replace it -- this changes the experiment!)")
-with open(os.path.join(a.data, "pairs.csv")) as f:
+with open(os.path.join(args.data, "pairs.csv")) as f:
     subjects = sorted({r["subject"] for r in csv.DictReader(f)}, key=lambda s: int(s.split("_")[0]))
-held = sorted(random.Random(a.seed).sample(subjects, a.n), key=lambda s: int(s.split("_")[0]))
+held = sorted(random.Random(args.seed).sample(subjects, args.n), key=lambda s: int(s.split("_")[0]))
 with open(out, "w") as f:
     f.write("\n".join(held) + "\n")
 print(f"{len(subjects)} identities; held out {len(held)}: {', '.join(held)}")
