@@ -1,0 +1,9 @@
+torch>=2.1
+torchvision>=0.16
+numpy
+opencv-python
+lpips
+matplotlib
+Pillow
+# facenet-pytorch pins old torch versions; install it separately with:
+#   pip install facenet-pytorch --no-deps

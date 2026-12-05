@@ -1,0 +1,27 @@
+# data (the IRIS database may not be redistributed) and derived images
+Data/
+Data_aligned/
+data/
+*.bmp
+
+# training runs, checkpoints and results
+runs/
+results*/
+*.pt
+*.pth
+*.log
+
+# Python / IDE
+__pycache__/
+*.pyc
+.idea/
+.vscode/
+.ipynb_checkpoints/
+
+# documents
+*.docx
+*.pdf
+
+# release staging (weights are published as GitHub Release assets)
+release_assets/
+publish_release.sh
